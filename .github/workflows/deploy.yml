@@ -1,35 +1,113 @@
 name: MerchantAssist CI/CD Pipeline
 
-# Trigger this pipeline automatically on every push to the 'main' branch
+# Run CI on both Pull Requests to 'main' AND pushes/merges into 'main'
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
 
 jobs:
-  # Job 1: Continuous Integration (Verify Docker Build in the Cloud)
+  # Job 1: Continuous Integration (Lint -> Unit Tests -> Docker Smoke Test)
   build-and-test:
     runs-on: ubuntu-latest # runs on temporary virtual Linux computer provided for free by GitHub(run-on: ubuntu-latest). It's sole purpose is to test if your compiles and if docker can build it successfully.
     steps:
       - name: 1. Checkout repository code
         uses: actions/checkout@v4 # prebuilt github action. It clones code repo onto GitHub's memory virtual machines so the runner has access to Dockerfile and python scripts.
+      
+      - name: 2. Set up Python 3.12(matches Dockerfile)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+        
+      - name: 3. Install runtime and dev dependencies
+        run: |
+          pip install --no-cache-dir -r requirements.txt
+          pip install --no-cache-dir -r requirements-dev.txt
 
-      - name: 2. Create dummy .env for build verification
-        run: echo "GEMINI_API_KEY=dummy_key_for_ci" > .env # because .env file is hidden, so github creates a .env folder so that Docker build doesn't crash looking for an API key.
+      - name: 4. Run linter (Ruff)
+        run: ruff check app tests
 
-      - name: 3. Build and boot containers to verify health
+      - name: 5. Run automated unit tests (Pytest)
+        run: python -m pytest -v
+
+      - name: 6. Create dummy .env for Docker CI smoke test
+        run: |
+          # write dummy Gemini key AND enable stub LLM mode so tha RQ worker container
+          # can resolve a ticket end-to-end without calling Google's live API.
+          echo "GEMINI_API_KEY=dummy_key_for_ci" > .env
+          echo "USE_MOCK_LLM=true" >> .env
+
+      - name: 7. Build, boot containers, and run smoke test
         run: |
           docker compose build
           docker compose up -d # Docker CLI commands, just boots up the docker container with these commands.
-          sleep 5
           docker compose ps
+
+          # Readiness Loop
+          # Poll /docs up to 15 times (every 2 seconds = 30s max) until FastAPI responds
+          echo "Waiting for FastAPI to become ready..."
+          # generates the number 1 2 3 ... 15
+          for i in $(seq 1 15); do
+
           # it pings FastAPI documentation page inside the container. If fastapi started up correctly, it will return a 200 status code. If it crashed exit 1, forces the entire github actions pipeline to fail immediately, stopping broken code from reaching production.
-          curl -f http://localhost:8000/docs || exit 1
-          docker compose down # Shuts up the container.
+          if curl -sf http://localhost:8000/docs > /dev/null; then
+            echo "FastAPI is ready!"
+            break
+          fi
+
+          # If we hit attempt 15 and it's still not up, print container logs and fail CI
+          # checks if loop variabe i equals (-eq) 15
+          if [ "$i" -eq 15 ]; then
+            echo "ERROR: FastAPI didn't become ready in time."
+            docker compose logs
+            exit 1
+          fi
+            sleep 2
+          done
+          
+          # End-to-End Test Part 1: Submit ticket via POST 
+          # Capture the JSON response body into the RESPONSE shell variable
+          RESPONSE=$(curl -sf -X POST http://localhost:8000/api/tickets \
+            -H "Content-Type: application/json" \
+            -d '{"merchant_id": "ci_smoke", "issue_text": "CI smoke test"}')
+          echo "POST response: $RESPONSE"
+
+          # Verify the API accepted and queued the job into Redis
+          echo "$RESPONSE" | grep -q '"queued"' || exit 1
+
+          # Parse out the generated ticket_id from the JSON response using Python
+          TICKET_ID=$(echo "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin)['ticket_id'])")
+          echo "Polling for ticket_id: $TICKET_ID"
+
+          # --- End-to-End Test Part 2: Poll GET until RQ worker completes it ---
+          for i in $(seq 1 15); do
+            POLL_RESPONSE=$(curl -sf "http://localhost:8000/api/tickets/$TICKET_ID")
+            echo "Poll attempt $i: $POLL_RESPONSE"
+            if echo "$POLL_RESPONSE" | grep -q '"completed"'; then
+              echo "SUCCESS: Full pipeline (API -> Redis -> Worker -> LangGraph -> Redis) verified!"
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "ERROR: Worker did not complete ticket in time."
+              docker compose logs
+              exit 1
+            fi
+            sleep 2
+          done
+      
+      - name: 8. Tear down Docker containers
+        # putting docker compose down in its own step with if: always() guarantees GitHub cleanly shuts down the containers even if step 7 fails partway through.
+        if: always() 
+        run: docker compose down
 
   # Job 2: Continuous Deployment (Ship to AWS EC2 via SSH)
   deploy-to-aws:
     needs: build-and-test # It tells github "Don't toch AWS unless job 1 passes 100% successfully." If step 1 borken, step 2 is skipped completely.
+    # CRITICAL SAFETY GUARD: Only deploy on actual merges/pushes to 'main' -NEVER on Pull Requests!
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Deploy latest containers to AWS EC2
@@ -39,12 +117,17 @@ jobs:
           username: ubuntu
           key: ${{ secrets.EC2_SSH_KEY }}
           script: | 
+            # Stop IMMEDIATELY if any command below returns a non-zero exit code.
+            # Without 'set -e', 'docker image prune' could succeed after a failed build
+            # and falsely report the deployment as green.
+            set -e
+
             # 1. This checks if the project folder already exists on AWS. If it's the first deployment, it clones repository using exact repo name(merchantAssistantAI). On future deployments, it just grabs the latest codes.
             if [ ! -d "merchantAssistantAI" ]; then
               git clone https://github.com/${{ github.repository }}.git merchantAssistantAI
-              fi
-              cd merchantAssistantAI
-              git pull origin main
+            fi
+            cd merchantAssistantAI
+            git pull origin main
 
             # 2. Write the production GEMINI_API_KEY from github secrets into .env on EC2
             echo "GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}" > .env
@@ -58,3 +141,14 @@ jobs:
 # .env, safely writes real secret API key from GitHub secrets into a production .env file on AWS server.
 # -d, rebuilds the live containers in the background.
 # prune -f(deletes old cached Docker images), so AWS hard drive never fills up. 
+# -f : Fail silently with a non-zero exit code on HTTP 4xx/5xx errors (stops CI on crashes)
+# -X POST (UPPERCASE X!) : Sets the HTTP request method to POST
+# -H : Tells FastAPI the request body is JSON (keep a space before the '\' line continuation!)
+# -d : JSON payload matching TicketRequest ("issue_text", NOT "issue_test")
+# | grep -q '"queued"' : Quietly checks that FastAPI responded with "queued"; if not, exit 1 fails CI
+
+# > vs. >> in Step 6 (.env creation):
+# Single > creates/overwrites .env from scratch with line 1 (GEMINI_API_KEY=...).
+# Double >> appends line 2 (USE_MOCK_LLM=true) to the bottom without erasing line 1.
+# Because docker-compose.yml already gives both api and worker env_file: - .env, both containers automatically pick up USE_MOCK_LLM=true in CI without changing docker-compose.yml.
+

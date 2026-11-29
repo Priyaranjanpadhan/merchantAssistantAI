@@ -1,4 +1,6 @@
 .env
 .venv/
-merchantAssistantAI.pdf
+*.pdf
 __pycache__
+.pytest_cache/
+.ruff_cache/

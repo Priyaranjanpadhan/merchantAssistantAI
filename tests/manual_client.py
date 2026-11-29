@@ -1,6 +1,7 @@
 # this file do the automated polling of the merchant request to the redis asking that is my request ready.
 
 import time
+
 import requests
 
 BASE_URL = "http://127.0.0.1:8000/api/tickets"
