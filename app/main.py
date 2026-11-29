@@ -2,10 +2,11 @@ import json
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import Body, Depends, FastAPI
+from fastapi import Body, Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 from redis import Redis
 from rq import Queue
+from rq.job import JobStatus
 
 from app.config import settings
 from app.worker import get_redis_conn, process_tickets
@@ -65,31 +66,57 @@ async def generate_ticket(
     unique_id = str(uuid4())
 
     # enqueue function to the queue
-    ticket_queue.enqueue(process_tickets, unique_id, ticket.merchant_id, ticket.issue_text)
+    ticket_queue.enqueue(
+        process_tickets,
+        unique_id,
+        ticket.merchant_id,
+        ticket.issue_text,
+        job_id=unique_id,
+        result_ttl=settings.result_ttl_seconds,
+        failure_ttl=settings.result_ttl_seconds,
+    )
     return {"ticket_id": unique_id, "status": "queued", "merchant": ticket.merchant_id}
 
 @app.get("/api/tickets/{ticket_id}")
 async def get_ticket_status(
     ticket_id: str,
-    redis_conn: Annotated[Redis, Depends(get_redis_conn)] # redis_conn is just a variable name. Redis the data type what type of object it is. Depends(get_redis_conn) the instruction for fastapi call the function and put it's return value in redis conn. 
+    redis_conn: Annotated[Redis, Depends(get_redis_conn)],
+    ticket_queue: Annotated[Queue, Depends(get_ticket_queue)],
 ):
-    key = f"result:{ticket_id}" # you might think that why result: is used but when we used multiple things in redis and maybe other thing has same keyid, so to know which database it belongs to we use this column method so we know which key it is.
-    # ask redis if a finished result exists for this ticket_id
+    key = f"result:{ticket_id}"
     saved_data = redis_conn.get(key)
 
-    # If saved data is none, the worker is still processing it
-    if saved_data is None:
-        return {"ticket_id" : ticket_id, "status": "processing"}
+    if saved_data is not None:
+        result_dict = json.loads(saved_data)
+        return {
+            "ticket_id": ticket_id,
+            "status": "completed",
+            "merchant_id": result_dict["merchant_id"],
+            "category": result_dict["category"],
+            "issue_text": result_dict["issue_text"],
+            "resolution": result_dict["resolution"],
+        }
 
-    # if it exists, convert the JSON string into a python dictionary and return it
-    result_dict = json.loads(saved_data)
-    # Delete from Redis RAM now that we have retrieved it!
-    redis_conn.delete(key)
-    return{
-        "ticket_id": ticket_id,
-        "status": "completed",
-        "merchant_id": result_dict["merchant_id"],
-        "category": result_dict["category"],
-        "issue_text": result_dict["issue_text"],
-        "resolution": result_dict["resolution"]
-    }
+    job = ticket_queue.fetch_job(ticket_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+
+    job_status = job.get_status(refresh=True)
+    if job_status in {JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED}:
+        return {"ticket_id": ticket_id, "status": "failed"}
+    if job_status in {
+        JobStatus.CREATED,
+        JobStatus.QUEUED,
+        JobStatus.DEFERRED,
+        JobStatus.SCHEDULED,
+    }:
+        return {"ticket_id": ticket_id, "status": "queued"}
+    if job_status == JobStatus.STARTED:
+        return {"ticket_id": ticket_id, "status": "processing"}
+    if job_status == JobStatus.FINISHED:
+        raise HTTPException(
+            status_code=410,
+            detail="Ticket result has expired.",
+        )
+
+    raise HTTPException(status_code=500, detail="Unknown ticket job status.")

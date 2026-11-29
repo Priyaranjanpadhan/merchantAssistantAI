@@ -2,6 +2,7 @@ import fakeredis
 import pytest
 from fastapi.testclient import TestClient
 from rq import Queue
+from rq.job import JobStatus
 
 from app.config import settings
 from app.main import app
@@ -54,15 +55,67 @@ def test_create_ticket_enqueues_job(client, fake_redis):
     # verify RQ actually received 1 job inside our fake Redis queue!
     queue = Queue(settings.queue_name, connection=fake_redis)
     assert len(queue) == 1
+    status_response = client.get(f"/api/tickets/{data['ticket_id']}")
+    assert status_response.json()["status"] == "queued"
 
-# Test 2: Does GET return 'processing' when the worker hasn't finished yet?
-def test_get_ticket_returns_processing_before_worker_finished(client):
+# Test 2: Unknown ticket IDs should not look like jobs that are still processing.
+def test_get_ticket_returns_not_found_for_unknown_ticket(client):
     response = client.get("/api/tickets/non-existent-id-123")
+    assert response.status_code == 404
+
+
+def test_get_ticket_returns_failed_for_failed_job(client, fake_redis):
+    queue = Queue(settings.queue_name, connection=fake_redis)
+    job = queue.enqueue(
+        process_tickets,
+        "ticket-failed",
+        "gyana",
+        "Payment is stuck.",
+        job_id="ticket-failed",
+    )
+    job.set_status(JobStatus.FAILED)
+
+    response = client.get("/api/tickets/ticket-failed")
     assert response.status_code == 200
     assert response.json() == {
-        "ticket_id": "non-existent-id-123",
-        "status": "processing"
+        "ticket_id": "ticket-failed",
+        "status": "failed",
     }
+
+
+def test_get_ticket_returns_processing_for_started_job(client, fake_redis):
+    queue = Queue(settings.queue_name, connection=fake_redis)
+    job = queue.enqueue(
+        process_tickets,
+        "ticket-processing",
+        "gyana",
+        "Payment is stuck.",
+        job_id="ticket-processing",
+    )
+    job.set_status(JobStatus.STARTED)
+
+    response = client.get("/api/tickets/ticket-processing")
+    assert response.status_code == 200
+    assert response.json() == {
+        "ticket_id": "ticket-processing",
+        "status": "processing",
+    }
+
+
+def test_get_ticket_returns_gone_when_completed_result_expired(client, fake_redis):
+    queue = Queue(settings.queue_name, connection=fake_redis)
+    job = queue.enqueue(
+        process_tickets,
+        "ticket-expired",
+        "gyana",
+        "Payment is stuck.",
+        job_id="ticket-expired",
+    )
+    job.set_status(JobStatus.FINISHED)
+
+    response = client.get("/api/tickets/ticket-expired")
+    assert response.status_code == 410
+
 
 # Test 3: Does the worker save the result to Redis WITH a 1-hour TTL?
 def test_worker_saves_result_with_ttl(fake_redis):
@@ -83,7 +136,7 @@ def test_worker_saves_result_with_ttl(fake_redis):
     ttl = fake_redis.ttl(f"result:{ticket_id}")
     assert 0 < ttl <= settings.result_ttl_seconds
 
-def test_get_ticket_returns_completed_and_deletes_on_read(client, fake_redis):
+def test_get_ticket_returns_completed_repeatedly(client, fake_redis):
     ticket_id = "ticket-delete-test"
 
     # Simulate the background worker finishing the ticket
@@ -103,9 +156,9 @@ def test_get_ticket_returns_completed_and_deletes_on_read(client, fake_redis):
     assert body["category"] == "BILLING"
     assert body["resolution"] == "Mock resolution: wait 3 business days for settlement."
 
-    # verify Delete-on-Read: Key must be gone from redis RAM now
-    assert fake_redis.get(f"result:{ticket_id}") is None
+    assert fake_redis.get(f"result:{ticket_id}") is not None
 
-    # Second GET: since it was deleted, API should no longer find it
+    # Polling again should still return the saved result.
     second_response = client.get(f"/api/tickets/{ticket_id}")
-    assert second_response.json()["status"] == "processing"
+    assert second_response.status_code == 200
+    assert second_response.json() == body
