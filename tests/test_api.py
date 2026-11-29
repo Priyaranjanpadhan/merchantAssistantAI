@@ -7,6 +7,7 @@ from app.config import settings
 from app.main import app
 from app.worker import get_redis_conn, process_tickets
 
+
 class FakeAgent:
     def invoke(self, state: dict) -> dict:
         return{

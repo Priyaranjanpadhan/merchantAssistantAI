@@ -1,8 +1,10 @@
 import json
+
 from redis import Redis
 
 from app.agent import build_support_agent
 from app.config import settings
+
 
 def get_redis_conn() -> Redis:
     return Redis(host=settings.redis_host, port=settings.redis_port)

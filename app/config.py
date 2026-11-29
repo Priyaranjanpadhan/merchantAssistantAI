@@ -1,5 +1,6 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 class Settings(BaseSettings):
     # priority: 1. Real OS/Docker env vars -> 2. .env file -> 3. Defaults below
     model_config = SettingsConfigDict(

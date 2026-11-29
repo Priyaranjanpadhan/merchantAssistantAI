@@ -1,9 +1,11 @@
+from typing import TypedDict
+
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
-from typing import TypedDict
-from langgraph.graph import StateGraph, START, END
+from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
+
 
 class TicketState(TypedDict):
     ticket_id : str

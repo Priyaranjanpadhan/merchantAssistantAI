@@ -1,13 +1,14 @@
-from fastapi import FastAPI, Depends, Body
+import json
 from typing import Annotated
 from uuid import uuid4
+
+from fastapi import Body, Depends, FastAPI
 from pydantic import BaseModel
 from redis import Redis
 from rq import Queue
-import json
 
-from app.worker import process_tickets, get_redis_conn
 from app.config import settings
+from app.worker import get_redis_conn, process_tickets
 
 app = FastAPI(title="MerchantAssist AI Backend", version="1.0.0")
 

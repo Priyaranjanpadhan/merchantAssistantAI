@@ -1,5 +1,6 @@
 from app.agent import build_support_agent, extract_text, router_decision
 
+
 class FakeResponse:
     """Mimics a LangChain AIMessage object(just needs a .content attribute)"""
     def __init__(self, content):
