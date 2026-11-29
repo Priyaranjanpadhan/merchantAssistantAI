@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     llm_timeout: int = 15
     llm_max_retries: int = 1
 
+    # Safety toggle: defaults to False so local & AWS ALWAYS use real Gemini.
+    # GttHub Actions sets USE_MOCK_LLM-true in .env so the Docker worker can complete an end-to-end smoke test without a real API key.
+    use_mock_llm: bool = False
+
 # Create one shared settings object that every other file imports
 settings = Settings()
 # Here is the exact lookup order BaseSettings follows at startup:

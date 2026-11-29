@@ -22,7 +22,25 @@ def extract_text(response) -> str:
         return content[0]["text"].strip() #grabs the first dictionary, ["text"] pulls out the string
     return str(content).strip() # If isinstance is False, then it would just return instead of crashing because None[0](will crash)
 
+class MockResponse:
+    """Minimal response wrapper that mimics the LangChain's AImessage(.content attr)"""
+    def __init__(self, content: str):
+        self.content = content
+
+class MockCILLM:
+    """Deterministic stub LLM used ONLY when USE_MOCK_LLM=true during CI smoke tests."""
+    def invoke(self, prompt: str) -> MockResponse:
+        # Router node asks to classify -> return a valid category
+        if "Classify the merchant issue" in prompt:
+            return MockResponse("TECHNICAL")
+        # Resolution node asks for a reply -> return a predictable smoke-test string
+        return MockResponse("CI smoke test resolution: worker and agent pipeline healthy.")
+
 def get_default_llm():
+    # If CI enabled stub mode via USE_MOCK_LLM=true, return the offline stub
+    # instead of trying to authenticate with Google Gemini usina a dummy key.
+    if settings.use_mock_llm:
+        return MockCILLM()
     load_dotenv()
     # it's not needed as we already have the load_dotenv, init_chat_model can fetch from the .env file/
     # os.environ["GOOGLE_API_KEY"] = os.getenv("GEMINI_API_KEY")
