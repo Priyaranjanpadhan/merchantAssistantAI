@@ -18,7 +18,7 @@ def process_tickets(ticket_id: str, merchant_id: str, issue_text: str, agent=Non
     support_agent = agent if agent is not None else build_support_agent()
 
     # If a test passed fakeredis, use it; otherwise CONNECT to a real redis.
-    redis_client = redis_conn if redis_conn is not None else get_redis_conn
+    redis_client = redis_conn if redis_conn is not None else get_redis_conn()
 
     # creating the initial state so that we can send it to support_agent as TicketState
     initial_state = {

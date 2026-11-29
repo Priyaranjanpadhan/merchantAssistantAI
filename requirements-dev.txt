@@ -1,0 +1,4 @@
+# we put a separate requirements because it's only for testing, it doesn't need to be on AWS.
+pytest
+fakeredis
+httpx

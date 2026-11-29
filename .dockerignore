@@ -4,3 +4,7 @@ __pycache__
 .env
 .git
 **/*.pdf
+.pytest_cache/
+.ruff_cache/
+tests/
+requirements-dev.txt
