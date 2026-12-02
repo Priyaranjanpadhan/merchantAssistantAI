@@ -6,7 +6,8 @@ from rq.job import JobStatus
 
 from app.config import settings
 from app.main import app
-from app.worker import get_redis_conn, process_tickets
+from app.redis_client import get_redis_conn
+from app.worker import process_tickets
 
 
 class FakeAgent:

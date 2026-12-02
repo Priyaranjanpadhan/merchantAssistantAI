@@ -3,25 +3,20 @@ from typing import Annotated
 from uuid import uuid4
 
 from fastapi import Body, Depends, FastAPI, HTTPException
-from pydantic import BaseModel
 from redis import Redis
 from rq import Queue
 from rq.job import JobStatus
 
 from app.config import settings
-from app.worker import get_redis_conn, process_tickets
+from app.redis_client import get_redis_conn
+from app.schemas import TicketRequest
+from app.worker import process_tickets
 
 app = FastAPI(title="MerchantAssist AI Backend", version="1.0.0")
 
 def get_ticket_queue(redis_conn: Annotated[Redis, Depends(get_redis_conn)]) -> Queue:
     """FastAPI dependency that builds the RQ queue using the injected Redis client."""
     return Queue(settings.queue_name, connection=redis_conn)
-
-# Let's say a merchant is making a request saying hey, payment provider(let's say Razorpay) a payment of 500rs got stuck. Please help. 
-# When they hit submit, razorpay frontend sends a POST request to FastAPI backend. The payload includes their unique merchant_id and their issue_text. 
-class TicketRequest(BaseModel):
-    merchant_id: str
-    issue_text: str
 
 @app.post("/api/tickets")
 async def generate_ticket(

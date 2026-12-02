@@ -1,13 +1,9 @@
 import json
 
-from redis import Redis
-
 from app.agent import build_support_agent
 from app.config import settings
+from app.redis_client import get_redis_conn
 
-
-def get_redis_conn() -> Redis:
-    return Redis(host=settings.redis_host, port=settings.redis_port)
 
 # maybe you think why can't we just write get_redis_conn in parameter(), but that would trigger function call as soon as python reaches there.
 # Python would try to connect to Redis at the moment worker.py is imported defeating out entire lazy initialization goal. 
