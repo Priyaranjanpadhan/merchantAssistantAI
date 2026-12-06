@@ -1,3 +1,4 @@
+from app.agent.llm import LLMClient
 from app.agent.prompts import (
     build_billing_prompt,
     build_router_prompt,
@@ -56,7 +57,7 @@ def router_decision(state: TicketState):
     else:
         return "tech_node"
 
-def make_router_node(model):
+def make_router_node(model: LLMClient):
     """Factory that returns a LangGraph router_node bound to the injected LLM."""
 
     # Because router_node is defined inside make_router_node(model), it captures
@@ -68,7 +69,7 @@ def make_router_node(model):
 
     return router_node
 
-def make_billing_node(model):
+def make_billing_node(model: LLMClient):
     """Factory that returns a LangGaph billing_node bound to the injected LLM."""
 
     def billing_node(state: TicketState) -> dict:
@@ -78,7 +79,7 @@ def make_billing_node(model):
 
     return billing_node
 
-def make_tech_node(model):
+def make_tech_node(model: LLMClient):
     def tech_node(state: TicketState) -> dict:
         prompt = build_tech_prompt(state["merchant_id"], state["issue_text"])
         response = model.invoke(prompt)

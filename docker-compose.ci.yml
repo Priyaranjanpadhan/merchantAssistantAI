@@ -1,0 +1,11 @@
+# Docker Compose override file used ONLY during GitHub Actions CI smoke tests.
+# It merges on top of docker-compose.yml when invoked with:
+#   docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d
+services:
+  worker:
+    # Mount the local tests/ directory into the worker container as read-only (:ro)
+    # so the CI harness can run without copying tests/ into the production Docker image.
+    volumes:
+      - ./tests:/app/tests:ro
+    # Override the production `rq worker` command to boot our FakeLLM-wired CI worker.
+    command: python -m tests.ci_worker

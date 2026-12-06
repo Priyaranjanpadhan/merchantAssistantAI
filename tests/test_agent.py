@@ -1,28 +1,12 @@
-from app.agent import build_support_agent, extract_text, router_decision
+from app.agent import (
+    build_support_agent,
+    extract_text,
+    reset_llm_factory,
+    router_decision,
+    set_llm_factory,
+)
+from tests.fakes import FakeLLM, FakeResponse
 
-
-class FakeResponse:
-    """Mimics a LangChain AIMessage object(just needs a .content attribute)"""
-    def __init__(self, content):
-        self.content = content
-
-class FakeLLM:
-    """
-    A deterministic fake LLM for unit testing.
-    - When asked to classify, it returns whatever category we configured.
-    - When asked to resolve, it checks WHICH node's prompt arrived so our test proves the graph routed to the exact right node!
-    """
-    def __init__(self, category_to_return: str):
-        self.category_to_return = category_to_return
-
-    def invoke(self, prompt: str):
-        if "Classify the merchant issue" in prompt:
-            return FakeResponse(self.category_to_return)
-        if "3 business days" in prompt:
-            return FakeResponse("MOCK_BILLING_RESOLUTION")
-        if "status page" in prompt:
-            return FakeResponse("MOCK_TECH_RESOLUTION")
-        raise ValueError(f"Unexpected prompt received: {prompt}")
 
 # Test 1: Does extract_text handle both Gemini's list format and plain strings?
 def test_extract_text_handles_both_formats():
@@ -81,3 +65,19 @@ def test_agent_routes_technical_ticket():
 
     assert result["category"] == "TECHNICAL"
     assert result["resolution"] == "MOCK_TECH_RESOLUTION"
+def test_build_support_agent_uses_registered_llm_factory():
+    # Register a fake factory via the provider boundary (just like CI does)
+    set_llm_factory(lambda: FakeLLM(category_to_return="TECHNICAL"))
+    try:
+        # Notice llm=None -> build_support_agent() must pull from our registered factory
+        agent = build_support_agent()
+        result = agent.invoke({
+            "ticket_id": "test-003",
+            "merchant_id": "gyana",
+            "issue_text": "Payment API is returning 500.",
+        })
+        assert result["category"] == "TECHNICAL"
+        assert result["resolution"] == "MOCK_TECH_RESOLUTION"
+    finally:
+        # Always reset global state in a finally block so it never leaks to other tests
+        reset_llm_factory()

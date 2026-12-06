@@ -8,3 +8,4 @@ __pycache__
 .ruff_cache/
 tests/
 requirements-dev.txt
+docker-compose.ci.yml
