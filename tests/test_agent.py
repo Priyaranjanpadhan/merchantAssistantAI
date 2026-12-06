@@ -32,6 +32,25 @@ def test_extract_text_handles_both_formats():
     assert extract_text(gemini_block_response) == "BILLING"
     assert extract_text(plain_string_response) == "TECHNICAL"
 
+def test_extract_text_handles_multiblock_and_empty_responses():
+    # Thinking block first, actual answer second (would have crashed content[0]["text"])
+    thinking_plus_text = FakeResponse([
+        {"type": "thinking", "thinking": "Customer mentions stuck settlement."},
+        {"type": "text", "text": " BILLING \n"},
+    ])
+    # Multiple text blocks should be joined cleanly
+    multi_text = FakeResponse([
+        {"type": "text", "text": "Line 1"},
+        {"type": "text", "text": "Line 2"},
+    ])
+    empty_list = FakeResponse([])
+    none_response = FakeResponse(None)
+
+    assert extract_text(thinking_plus_text) == "BILLING"
+    assert extract_text(multi_text) == "Line 1\nLine 2"
+    assert extract_text(empty_list) == ""
+    assert extract_text(none_response) == ""
+
 # Test 2: Does our pure routing function handle lowercase LLM output?
 def test_router_decision_routes_correctly():
     assert router_decision({"category": "BILLING"}) == "billing_node"
