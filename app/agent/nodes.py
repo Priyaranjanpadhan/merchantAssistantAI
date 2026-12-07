@@ -6,6 +6,8 @@ from app.agent.prompts import (
 )
 from app.agent.state import TicketState
 
+# Closed allowlist of categories that are permitted to enter automated LLM resolution nodes.
+VALID_CATEGORIES = frozenset({"BILLING", "TECHNICAL"})
 
 def extract_text(response) -> str:
     """Handles both Gemini block-list reponses and plain string responses."""
@@ -49,13 +51,51 @@ def extract_text(response) -> str:
 
     # Fallback: Convert any unexpected type safely to string
     return str(content).strip()
+
+def normalize_category(raw_category: str) -> str:
+    """ Strictly normalize classifier output to BILLING, TECHNICAL or UNCLASSIFIED.
+
+    Fail-closed design:
+    - Accepts clean case/punctuation variations(e.g: 'billing', 'category: TECHNICAL')
+    - Rejects multi-word sentences, empty strings, or prompt-injected text by returning 'UNCLASSIFIED' instead of guessing with substring matching.
+    """
+    cleaned = raw_category.strip().upper()
+    # Handle harmless model verbosity like "Category: BILLING"
+    if cleaned.startswith("CATEGORY:"):
+        cleaned = cleaned.removeprefix("CATEGORY:").strip()
+    # Strip trailing punctuation like "BILLING.", or "TECHNICAL"
+    cleaned = cleaned.rstrip(".!:")
+
+    if cleaned in VALID_CATEGORIES:
+        return cleaned
+    return "UNCLASSIFIED"
     
 # conditional edge logic: either biiling_node or tech_node
-def router_decision(state: TicketState):
-    if "BILLING" in state["category"].upper():
+def router_decision(state: TicketState) -> str:
+    """Fail closed conditional edge: unrecognized categories always escalate safely."""
+    category = normalize_category(state.get("category", ""))
+    if category == "BILLING":
         return "billing_node"
-    else:
+    elif category == "TECHNICAL":
         return "tech_node"
+    # Fail closed! Never silently dump unkown injected tickets into tech_node.
+    return "escalation_node"
+
+# This is fail-closed security: if the classifier couldn't confidently identify the ticket (or got tripped up by prompt injection), 
+# sending that same suspicious ticket into another LLM call risks generating rogue promises. Returning a deterministic human-escalation message guarantees safe behavior and zero wasted tokens.
+def escalation_node(state: TicketState) -> dict:
+    """Deterministic fallback for unclassified or suspicious tickets.
+    
+    Intentionally does NOT call the LLM a second time this prevents hallucinated policies, 
+    avoids wasting tokens, and blocks second stage prompt injection.
+    """
+    return{
+        "category": "UNCLASSIFIED",
+        "resolution": (
+            f"Hello {state['merchant_id']}, we could not automatically classify your request."
+            "Your ticket has been escalated to a human support specialist who will follow up shortly."
+        )
+    }
 
 def make_router_node(model: LLMClient):
     """Factory that returns a LangGraph router_node bound to the injected LLM."""
@@ -65,7 +105,7 @@ def make_router_node(model: LLMClient):
     def router_node(state: TicketState) -> dict:
         prompt = build_router_prompt(state["issue_text"])
         response = model.invoke(prompt)
-        return {"category": extract_text(response)}
+        return {"category": normalize_category(extract_text(response))}
 
     return router_node
 
