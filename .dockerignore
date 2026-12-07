@@ -1,6 +1,6 @@
 .venv
 __pycache__
-*.__pyc
+*.pyc
 .env
 .git
 **/*.pdf

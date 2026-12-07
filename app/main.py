@@ -35,7 +35,7 @@ async def generate_ticket(
                         "summary": "2. Billing: Sent to wrong person",
                         "value": {
                             "merchant_id": "razor_merchant",
-                            "issue_text": "Your payment server is down and returning a 500 error."
+                            "issue_text": "I accidentally transferred 500rs to the wrong account, please reverse it."
                         }
                     },
                     "tech_server_down":{

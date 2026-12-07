@@ -46,7 +46,47 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.ci.yml build
           docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d
           docker compose -f docker-compose.yml -f docker-compose.ci.yml ps
-      
+          # --- Readiness Loop (waits up to 30s for FastAPI to respond) ---
+          echo "Waiting for FastAPI to become ready..."
+          for i in $(seq 1 15); do
+            if curl -sf http://localhost:8000/docs > /dev/null; then
+              echo "FastAPI is ready!"
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "ERROR: FastAPI did not become ready in time."
+              docker compose -f docker-compose.yml -f docker-compose.ci.yml logs
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # --- End-to-End Test Part 1: Submit ticket via POST ---
+          RESPONSE=$(curl -sf -X POST http://localhost:8000/api/tickets \
+            -H "Content-Type: application/json" \
+            -d '{"merchant_id": "ci_smoke", "issue_text": "CI smoke test"}')
+          echo "POST response: $RESPONSE"
+          echo "$RESPONSE" | grep -q '"queued"' || exit 1
+
+          # Parse ticket_id from JSON response
+          TICKET_ID=$(echo "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin)['ticket_id'])")
+          echo "Polling for ticket_id: $TICKET_ID"
+
+          # --- End-to-End Test Part 2: Poll GET until CI worker completes it ---
+          for i in $(seq 1 15); do
+            POLL_RESPONSE=$(curl -sf "http://localhost:8000/api/tickets/$TICKET_ID")
+            echo "Poll attempt $i: $POLL_RESPONSE"
+            if echo "$POLL_RESPONSE" | grep -q '"completed"'; then
+              echo "SUCCESS: Full pipeline (API -> Redis -> CI Worker -> LangGraph -> Redis) verified!"
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "ERROR: Worker did not complete ticket in time."
+              docker compose -f docker-compose.yml -f docker-compose.ci.yml logs
+              exit 1
+            fi
+            sleep 2
+          done
       - name: 8. Tear down Docker containers
         # putting docker compose down in its own step with if: always() guarantees GitHub cleanly shuts down the containers even if step 7 fails partway through.
         if: always() 

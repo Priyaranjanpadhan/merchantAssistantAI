@@ -11,8 +11,8 @@
 
 An event-driven, asynchronous AI backend that triages, routes, and resolves merchant support tickets using **FastAPI**, **Redis & Python RQ**, **LangGraph**, and **Google Gemini**, containerized with **Docker Compose** and continuously deployed to **AWS EC2** via **GitHub Actions**.
 
-> **Project Status (Foundational v1.0 — Active Development):**  
-> This repository represents the **foundational asynchronous core** of the system, built to demonstrate non-blocking LLM ingestion, message queuing, multi-agent routing, and automated cloud CI/CD. It is an evolving architecture upcoming iterations will integrate **Retrieval-Augmented Generation (RAG)** over live merchant policy knowledge bases and expand into a broader **multi-system distributed architecture**.
+> **Project Status (Phase 1 Hardened Core — Preparing for Phase 2 RAG):**
+> This repository implements the **modular, production-hardened asynchronous core** of the system—featuring dependency injection, fail-closed multi-agent routing, input/prompt-injection guardrails, 20 offline unit tests, and automated CI/CD. Upcoming iterations will integrate **Retrieval-Augmented Generation (RAG)** over live merchant policy knowledge bases.
 
 ---
 
@@ -23,93 +23,88 @@ In payment gateways and merchant platforms (e.g., Razorpay, Stripe), thousands o
 
 ### The Solution: Decoupled Producer–Consumer Architecture
 **MerchantAssist AI** decouples ticket ingestion from AI inference:
-1. **Non-Blocking Ingestion:** FastAPI validates the incoming merchant payload, assigns a unique `ticket_id` (UUID4), enqueues the job into **Redis**, and returns `"status": "queued"` without waiting for LLM processing.
-2. **Background Multi-Agent Execution:** An isolated **Python RQ Worker** pulls jobs from Redis and executes a **LangGraph `StateGraph`** workflow. A Router Agent classifies the issue (`BILLING` vs. `TECHNICAL`) and routes it via conditional edges to a specialized domain sub-agent.
-3. **Ephemeral State & Polling:** Completed resolutions are serialized into Redis under a namespaced key (`result:{ticket_id}`) with automatic TTL expiration and delete-on-read memory cleanup.
+1. **Validated, Non-Blocking Ingestion:** FastAPI strictly validates incoming merchant payloads via Pydantic (`TicketRequest`), assigns a unique `ticket_id` (UUID4), enqueues the job into **Redis**, and immediately returns `"status": "queued"`.
+2. **Background Multi-Agent Execution:** An isolated **Python RQ Worker** pops jobs from Redis (FIFO) and runs a **LangGraph `StateGraph`** workflow. A fail-closed Router Agent normalizes classification (`BILLING`, `TECHNICAL`, or `UNCLASSIFIED`) and routes tickets to specialized domain sub-agents—or deterministically escalates ambiguous/suspicious tickets without calling the LLM a second time.
+3. **Explicit Lifecycle & Idempotent Polling:** Completed resolutions are stored in Redis under a namespaced key (`result:{ticket_id}`) with a 1-hour TTL (`ex=3600`). `GET /api/tickets/{ticket_id}` tracks full RQ job states (`queued`, `processing`, `completed`, `failed`, `404` unknown ticket, `410` expired result) and supports safe repeated reads without deleting data on `GET`.
 
 ---
 
 ## 2. System Architecture & Data Flow
 
 ```text
-[Client / Merchant System (client_test.py or Swagger UI)]
+[Client / Merchant System (tests/manual_client.py or Swagger UI)]
    │
    ├──► 1. POST /api/tickets (merchant_id, issue_text)
    │         │
    │         ▼
-   │    [FastAPI Web Server (main.py)]
-   │      • Validates payload via Pydantic (TicketRequest)
-   │      • Generates UUID4 ticket_id
-   │      • Enqueues job into Redis Queue ("support_tickets")
+   │    [FastAPI Web Server (app/main.py)]
+   │      • Validates payload via Pydantic (app/schemas.py: regex + length caps)
+   │      • Generates UUID4 ticket_id & reuses cached Redis pool (app/redis_client.py)
+   │      • Enqueues job into Redis Queue ("support_tickets") with job_id=ticket_id
    │      • Instantly returns {"ticket_id": "...", "status": "queued"}
    │
    │    =======================================================================
    │    ASYNC BACKGROUND PIPELINE (Decoupled from HTTP Thread)
    │
-   │    [Redis Broker (Port 6379)] ──► [RQ Worker (worker.py)]
-   │                                      │
-   │                                      ▼ Invokes LangGraph (agent.py)
-   │                             ┌────────────────────────┐
-   │                             │      router_node       │
-   │                             │ (Classifies Issue Type)│
-   │                             └───────────┬────────────┘
-   │                                         │ Conditional Edge (router_decision)
-   │                            ┌────────────┴────────────┐
-   │                            ▼                         ▼
-   │                 ┌────────────────────┐    ┌────────────────────┐
-   │                 │    billing_node    │    │     tech_node      │
-   │                 │ (Settlement/Refund │    │ (500 Errors/API Key│
-   │                 │   Policy Engine)   │    │  & Webhook Policy) │
-   │                 └──────────┬─────────┘    └──────────┬─────────┘
-   │                            └────────────┬────────────┘
-   │                                         ▼
-   │                   Writes JSON to Redis (`result:{ticket_id}`, ex=3600)
+   │    [Isolated Redis Broker] ──► [RQ Worker (app/worker.py)]
+   │    (Internal network, AOF)          │
+   │                                     ▼ Invokes LangGraph (app/agent/graph.py)
+   │                            ┌──────────────────────────┐
+   │                            │       router_node        │
+   │                            │ (XML-delimited + strict  │
+   │                            │   category allowlist)    │
+   │                            └────────────┬─────────────┘
+   │                                         │ Fail-Closed Conditional Edge
+   │                    ┌────────────────────┼────────────────────┐
+   │                    ▼                    ▼                    ▼
+   │          ┌──────────────────┐ ┌──────────────────┐ ┌────────────────────┐
+   │          │   billing_node   │ │    tech_node     │ │  escalation_node   │
+   │          │ (Settlement &    │ │ (500 Errors, API │ │ (Deterministic —   │
+   │          │  Refund Policy)  │ │  Key & Webhooks) │ │  NO second LLM)    │
+   │          └────────┬─────────┘ └────────┬─────────┘ └─────────┬──────────┘
+   │                   └────────────────────┼─────────────────────┘
+   │                                        ▼
+   │                  Writes JSON to Redis (`result:{ticket_id}`, ex=3600)
    │    =======================================================================
    │
-   └──► 2. GET /api/tickets/{ticket_id} (Automated Short Polling)
+   └──► 2. GET /api/tickets/{ticket_id} (Idempotent Polling)
              │
-             ├──► While Worker is Running: Returns {"status": "processing"}
-             └──► When Worker Completes:   Fetches JSON, deletes key from Redis RAM,
-                                           and returns {"status": "completed", ...}
+             ├──► Unknown ID:       HTTP 404 Not Found
+             ├──► Queued / Started: {"status": "queued"} / {"status": "processing"}
+             ├──► Worker Failed:    {"status": "failed"}
+             ├──► Completed:        {"status": "completed", ...} (re-readable until TTL)
+             └──► Result Expired:   HTTP 410 Gone
 ```
 
 ---
 
 ## 3. Key Engineering Highlights
 
-* **Stateful Multi Agent Routing (`LangGraph`):** Uses a strictly typed `TicketState` (`TypedDict`) shared across graph nodes (`START` $\rightarrow$ `router_node` $\rightarrow$ `billing_node` | `tech_node` $\rightarrow$ `END`).
-* **Production LLM Resilience (`.with_fallbacks()`):** Configured with a primary Gemini model (15s timeout, 1 retry) and a backup model. If the primary model request fails, LangChain can try the configured fallback model.
-* **In Memory Lifecycle & RAM Protection:**
-  * **Key Namespacing:** Separates finished ticket payloads (`result:{ticket_id}`) from internal RQ queue registries (`rq:queue:support_tickets`).
-  * **Delete on Read + TTL Backup:** Immediately deletes resolved tickets from Redis RAM (`redis_conn.delete()`) upon client retrieval, backed by a 1 hour TTL (`ex=3600`) so abandoned tickets never cause Out Of Memory(OOM) leaks.
-* **Single Image Multi Container Orchestration:** Both the FastAPI web server (`merchantassistai_api`) and the background worker (`merchantassistai_worker`) are built from a single layer-cached `Dockerfile` and orchestrated alongside `redis:7-alpine` via `docker-compose.yml`.
-* **Automated CI/CD Pipeline (`GitHub Actions` $\rightarrow$ `AWS EC2`):**
-  * **Continuous Integration (CI):** Spins up an Ubuntu runner on every push to `main`, builds the Docker images, boots the multi-container stack, and runs a live health check (`curl -f http://localhost:8000/docs`).
-  * **Continuous Deployment (CD):** If and only if CI passes (`needs: build-and-test`), SSHes into the production AWS EC2 instance, pulls the latest commit, injects production secrets, rebuilds containers in detached mode, and prunes dangling images.
+- **Modular Package & Dependency Injection:** Cleanly separated into `app/main.py`, `app/worker.py`, `app/config.py` (`pydantic-settings`), `app/schemas.py`, `app/redis_client.py` (`@lru_cache` connection pool reuse), and the `app/agent/` subpackage (`state`, `prompts`, `nodes`, `graph`, `llm`).
+- **Fail-Closed Routing & Prompt-Injection Guardrails:**
+  - Strict Pydantic validation rejects whitespace-only payloads, caps `issue_text` at 2,000 characters, and restricts `merchant_id` to `^[a-zA-Z0-9_-]+$` (max 64 chars).
+  - Untrusted ticket text is wrapped in `<merchant_issue>` XML delimiters with angle-bracket escaping (`<`/`>` $\rightarrow$ `&lt;`/`&gt;`).
+  - `normalize_category()` enforces a strict allowlist (`BILLING`, `TECHNICAL`); any unrecognized or injected output routes to a deterministic `escalation_node` without making another LLM call.
+- **Pluggable LLM Provider Boundary (`app/agent/llm.py`):** Defines an `LLMClient` `Protocol` with Gemini primary $\rightarrow$ backup `.with_fallbacks()` resilience, timeouts, and retries—keeping all test doubles strictly inside `tests/` and out of production `app/` code.
+- **Hardened Redis Deployment (`docker-compose.yml`):** Isolated inside Docker's internal network (no public port `6379` exposure), AOF persistence on a named Docker volume (`redis_data`), a 256 MB memory cap (`--maxmemory-policy noeviction`), and container health checks (`condition: service_healthy`).
+- **Automated Testing & CI/CD (`GitHub Actions` $\rightarrow$ `AWS EC2`):**
+  - **20 Offline Unit Tests (`pytest`):** Covers multi-block Gemini extraction, fail-closed routing, delimiter escaping, FastAPI lifecycle states (`404`/`410`/`queued`/`processing`/`failed`/`completed`), Redis TTL, and parametrized input validation using `FakeLLM` and `fakeredis`.
+  - **Continuous Integration (CI):** Runs on every Pull Request and push to `main`—executes `ruff` linting, `pytest`, and an end-to-end Docker Compose smoke test (using `docker-compose.ci.yml` to mount `tests/ci_worker.py` read-only) with readiness retries and full ticket polling.
+  - **Continuous Deployment (CD):** Gated strictly to merges on `main` (`if: github.event_name == 'push' && github.ref == 'refs/heads/main'`) with `set -e` fail-fast SSH deployment to AWS EC2.
 
 ---
 
 ## 4. Accessing the FastAPI Interface (`/docs`)
 
-FastAPI automatically generates an interactive **OpenAPI (Swagger UI)** dashboard where you can inspect the request/response schemas and trigger the asynchronous pipeline directly from your browser:
+FastAPI automatically generates an interactive **OpenAPI (Swagger UI)** dashboard where you can inspect schemas and trigger the asynchronous pipeline directly from your browser:
 
-### Live AWS Cloud Deployment
-Navigate to the deployed EC2 instance IP on port `8000` with `/docs` appended:
-```text
-http://<AWS_EC2_PUBLIC_IP>:8000/docs
-```
-
-
-### Local Development
-When running locally via Docker Compose or Uvicorn, open:
-```text
-http://localhost:8000/docs
-```
+- **Live AWS Cloud Deployment:** `http://<AWS_EC2_PUBLIC_IP>:8000/docs`
+- **Local Development:** `http://localhost:8000/docs`
 
 ### How to Test via Swagger UI
-1. Expand **`POST /api/tickets`**, click **Try it out**, enter a `merchant_id` and `issue_text`, and click **Execute**.
+1. Expand **`POST /api/tickets`**, click **Try it out**, pick one of the built-in examples (or enter a `merchant_id` and `issue_text`), and click **Execute**.
 2. Copy the returned `ticket_id` UUID from the response body.
-3. Expand **`GET /api/tickets/{ticket_id}`**, paste the `ticket_id`, and click **Execute** to retrieve the categorized AI resolution once the background worker finishes processing.
+3. Expand **`GET /api/tickets/{ticket_id}`**, paste the `ticket_id`, and click **Execute** to track status transitions until `"status": "completed"` returns the AI resolution.
 
 ---
 
@@ -119,16 +114,33 @@ http://localhost:8000/docs
 merchantAssistantAI/
 ├── .github/
 │   └── workflows/
-│       └── deploy.yml       # GitHub Actions CI/CD pipeline (Build, Health Check & AWS EC2 Deploy)
-├── agent.py                 # LangGraph StateGraph, TicketState schema, Router & Sub-Agent nodes
-├── worker.py                # Python RQ background consumer & Redis result serialization
-├── main.py                  # FastAPI application (POST ingestion & GET polling endpoints)
-├── client_test.py           # Automated client polling simulation script
-├── Dockerfile               # Python 3.12-slim image with Docker layer caching
-├── docker-compose.yml       # Orchestrates redis, api, and worker containers
-├── requirements.txt         # Locked Python dependencies
-├── .dockerignore            # Excludes local .venv, .env, and cache from Docker build context
-└── .gitignore               # Protects secrets (.env) and local artifacts from Git tracking
+│       └── deploy.yml          # GitHub Actions CI (Ruff, Pytest, Docker smoke) & AWS CD
+├── app/
+│   ├── agent/
+│   │   ├── __init__.py         # Public package facade exports
+│   │   ├── graph.py            # LangGraph StateGraph wiring
+│   │   ├── llm.py              # LLMClient protocol & Gemini fallback factory
+│   │   ├── nodes.py            # Node factories, extract_text, fail-closed routing & escalation
+│   │   ├── prompts.py          # XML-delimited, injection-hardened prompt builders
+│   │   └── state.py            # TicketState TypedDict schema
+│   ├── config.py               # Centralized Pydantic BaseSettings
+│   ├── main.py                 # FastAPI endpoints & Depends() injection
+│   ├── redis_client.py         # Cached shared Redis connection pool
+│   ├── schemas.py              # Validated Pydantic API schemas
+│   └── worker.py               # RQ background consumer & Redis TTL persistence
+├── tests/
+│   ├── ci_worker.py            # CI-only RQ worker harness wired to FakeLLM
+│   ├── fakes.py                # Shared FakeLLM & FakeResponse test doubles
+│   ├── manual_client.py        # Local automated polling client script
+│   ├── test_agent.py           # Routing, extraction, provider & guardrail unit tests
+│   └── test_api.py             # FastAPI lifecycle, TTL & input-validation tests
+├── Dockerfile                  # Python 3.12-slim image with layer caching
+├── docker-compose.yml          # Production stack (isolated Redis + API + Worker)
+├── docker-compose.ci.yml       # CI-only worker override (mounts tests/ read-only)
+├── requirements.txt            # Production Python dependencies
+├── requirements-dev.txt        # Dev & CI dependencies (pytest, fakeredis, httpx, ruff)
+├── .dockerignore               # Excludes tests/, dev deps, .env & caches from prod image
+└── .gitignore                  # Protects secrets (.env) and local artifacts from Git
 ```
 
 ---
@@ -139,7 +151,7 @@ merchantAssistantAI/
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/Priyaranjanpadhan/merchantAssistantAI.git
+   git clone [https://github.com/Priyaranjanpadhan/merchantAssistantAI.git](https://github.com/Priyaranjanpadhan/merchantAssistantAI.git)
    cd merchantAssistantAI
    ```
 2. **Create your `.env` file:**
@@ -148,32 +160,38 @@ merchantAssistantAI/
    ```
 3. **Build and start all 3 containers (`redis`, `api`, `worker`):**
    ```bash
-   docker compose up --build
+   docker compose up -d --build
    ```
 4. **Access the API:**
-   * Interactive Swagger UI: `http://localhost:8000/docs`
-   * Or run the automated polling script in a separate terminal:
+   - Interactive Swagger UI: `http://localhost:8000/docs`
+   - Or run the polling script in a separate terminal:
      ```bash
-     python3 client_test.py
+     python3 tests/manual_client.py
      ```
 
-### Option B: Run Manually with Python Virtual Environment
+### Option B: Run Offline Tests & Linter (No Docker or API Key Needed)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+
+# Run Ruff linter and all 20 offline unit tests
+ruff check app tests
+python -m pytest -v
+```
+
+### Option C: Run Manually with Python Virtual Environment
 
 1. **Start Redis via Docker:**
    ```bash
    docker run -d --name merchant-redis -p 6379:6379 redis:7-alpine
    ```
-2. **Create and activate a virtual environment:**
+2. **Start the FastAPI Server (Terminal 1):**
    ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
+   uvicorn app.main:app --reload
    ```
-3. **Start the FastAPI Server (Terminal 1):**
-   ```bash
-   uvicorn main:app --reload
-   ```
-4. **Start the RQ Background Worker (Terminal 2):**
+3. **Start the RQ Background Worker (Terminal 2):**
    ```bash
    # On Linux:
    rq worker support_tickets
@@ -181,31 +199,26 @@ merchantAssistantAI/
    # On macOS (avoids Objective-C fork() safety crashes):
    rq worker -w rq.SimpleWorker support_tickets
    ```
-5. **Run the Automated Polling Client (Terminal 3):**
+4. **Run the Polling Client (Terminal 3):**
    ```bash
-   python3 client_test.py
+   python3 tests/manual_client.py
    ```
 
 ---
 
 ## 7. CI/CD & AWS EC2 Deployment Setup
 
-The `.github/workflows/deploy.yml` pipeline deploys pushes to `main` onto an **AWS EC2 Ubuntu** instance in two stages:
+The `.github/workflows/deploy.yml` pipeline runs in two stages:
 
-1. **Continuous integration:** GitHub Actions builds the Docker Compose services, starts them, and checks that the FastAPI documentation endpoint responds successfully.
-2. **Continuous deployment:** Only after the CI job succeeds, GitHub Actions connects to EC2 over SSH, pulls the latest `main` branch, writes the production Gemini key to `.env`, rebuilds the containers, and starts them in detached mode.
+1. **Continuous Integration (`build-and-test` — runs on Pull Requests & pushes to `main`):** Installs dependencies, runs `ruff check app tests`, executes all 20 `pytest` unit tests, builds the Docker stack with `docker-compose.ci.yml`, waits for `/docs` readiness, submits a real ticket via `POST /api/tickets`, and polls `GET /api/tickets/{id}` until `"completed"`.
+2. **Continuous Deployment (`deploy-to-aws` — pushes/merges to `main` ONLY):** Connects to EC2 over SSH (`set -e` fail-fast), pulls `main`, writes the production `GEMINI_API_KEY` to `.env`, rebuilds and restarts containers (`sudo docker compose up -d --build`), and prunes unused images.
 
-### EC2 prerequisites
+### EC2 Prerequisites
 
-The EC2 instance must have the following installed and configured:
+- Ubuntu with the `ubuntu` SSH user, Git, Docker Engine, and Docker Compose plugin (`docker compose`)
+- AWS Security Group allowing inbound TCP port `8000` (API) and port `22` (SSH) — **port `6379` must NOT be exposed publicly**
 
-* Ubuntu with the `ubuntu` SSH user
-* Git
-* Docker Engine
-* Docker Compose plugin (`docker compose`)
-* An AWS Security Group rule allowing inbound TCP traffic on port `8000`
-
-To configure deployment on your own fork, add the following Repository Secrets under **GitHub Settings $\rightarrow$ Secrets and variables $\rightarrow$ Actions**:
+Add the following Repository Secrets under **GitHub Settings $\rightarrow$ Secrets and variables $\rightarrow$ Actions**:
 
 | Secret Name | Description |
 | :--- | :--- |
@@ -213,20 +226,16 @@ To configure deployment on your own fork, add the following Repository Secrets u
 | `EC2_SSH_KEY` | Full contents of the `.pem` private key for the `ubuntu` user |
 | `GEMINI_API_KEY` | Production Google Gemini API key injected into `.env` on EC2 |
 
-Never commit `.env`, API keys, `.pem` files, or SSH private keys to the repository.
+### Deployment Troubleshooting
 
-### Deployment troubleshooting
-
-* **`Error: missing server host`:** Check that the secret is named exactly `EC2_HOST` and contains the EC2 public IPv4 address or public DNS name.
-* **`ssh: no key found` or `unable to authenticate`:** Replace `EC2_SSH_KEY` with the complete contents of the EC2 private `.pem` file. Do not use the `.pub` file. The key must include its `BEGIN` and `END` lines.
-* **`Permission denied (publickey)`:** Confirm that the key belongs to the EC2 instance, the SSH username is `ubuntu`, and the instance security group allows inbound TCP port `22` from GitHub Actions.
-* **`docker: command not found`:** Install Docker Engine and the Docker Compose plugin on the EC2 instance, then verify them with `docker --version` and `docker compose version`.
-* **Containers start but the API is unreachable:** Confirm that port `8000` is allowed by the EC2 Security Group and check the server logs with:
-
+- **`Error: missing server host`:** Verify the secret is named `EC2_HOST` and contains the EC2 public IPv4 address or public DNS name.
+- **`ssh: no key found` / `Permission denied (publickey)`:** Ensure `EC2_SSH_KEY` contains the full private `.pem` file (including `BEGIN`/`END` lines), username is `ubuntu`, and Security Group allows TCP port `22`.
+- **Containers start but API is unreachable:** Confirm port `8000` is open in the EC2 Security Group and inspect logs:
   ```bash
   sudo docker compose ps
-  sudo docker compose logs --tail=100 api worker
+  sudo docker compose logs --tail=100 api worker redis
   ```
-
-* **The worker cannot process tickets:** Confirm that the Redis, API, and worker services are all running and that the API and worker use `REDIS_HOST=redis` inside Docker Compose.
-* **Gemini requests fail:** Confirm that `GEMINI_API_KEY` is present in the EC2 `.env` file and that the key is active. Never print the key in logs or commit it to Git.
+- **Inspecting isolated Redis inside Docker:** Because port `6379` is intentionally not published to the host, connect through Docker directly:
+  ```bash
+  sudo docker compose exec redis redis-cli ping
+  ```

@@ -11,7 +11,7 @@ VALID_CATEGORIES = frozenset({"BILLING", "TECHNICAL"})
 
 def extract_text(response) -> str:
     """Handles both Gemini block-list reponses and plain string responses."""
-    content = response.content
+
     # Safely grab response.content; if someone accidentally passes a raw string/none
     # getattr falls back to 'response'itself instead of crashing with AttributeError.
     # getattr(response, "content", response): Python's safe attribute lookup. It tries to read response.content; if response doesn't have a .content attribute, it returns the third argument (response) instead of throwing AttributeError.
@@ -60,10 +60,11 @@ def normalize_category(raw_category: str) -> str:
     - Rejects multi-word sentences, empty strings, or prompt-injected text by returning 'UNCLASSIFIED' instead of guessing with substring matching.
     """
     cleaned = raw_category.strip().upper()
-    # Handle harmless model verbosity like "Category: BILLING"
+    # startswith(prefix) returns True ONLY if the string begins with that exact text
     if cleaned.startswith("CATEGORY:"):
+        # removeprefix(prefix) chops that EXACT whole prefix off the front
         cleaned = cleaned.removeprefix("CATEGORY:").strip()
-    # Strip trailing punctuation like "BILLING.", or "TECHNICAL"
+    # Strip trailing punctuation like "BILLING.", or "TECHNICAL!" rstrip means to the right
     cleaned = cleaned.rstrip(".!:")
 
     if cleaned in VALID_CATEGORIES:
@@ -92,7 +93,7 @@ def escalation_node(state: TicketState) -> dict:
     return{
         "category": "UNCLASSIFIED",
         "resolution": (
-            f"Hello {state['merchant_id']}, we could not automatically classify your request."
+            f"Hello {state['merchant_id']}, we could not automatically classify your request. "
             "Your ticket has been escalated to a human support specialist who will follow up shortly."
         )
     }

@@ -3,8 +3,28 @@ services:
   redis:
     image: redis:7-alpine
     container_name: merchantassistai_redis
-    ports:
-      - "6379:6379"
+    # Security: No `ports:` section here!
+    # Redis stays isolated inside docker's private network, reachable ONLY by
+    # the `api` and `worker`containers at `redis:6379` - never exposed to the internet. 
+    # TO run manually during debugging(run: docker compose exec redis redis-cli)
+    # command: > {The > symbol let's us write one long shell command cleanly across multiple lines.}
+    # --appendonly yes -> Tells Redis to log every write command to an append-only file inside /data. When the container restarts during an AWS deply, Redis replays that file and restores queue and unexpired results.
+    # --maxmemory-policy noeviction -> Policies like allkeys-lru silently delete keys when full which would randomly delete live RQ queue metadata and corrupt backgrond jobs. With this redis refused new writes cleanly with an error instead of silently corrupting queue.
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy noeviction 
+    volumes:
+      # Persist Redis AOF data across container restarts and AWS redeployments
+      - redis_data:/data
+    healthcheck:
+      # Docker runs `redis-cli ping` every 5s; container is marked "healthy" only when Redis replies PONG
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped # If AWS EC2 machine reboots or a container crashes unexpectedly, Docker automatically brings it back up—unless you explicitly stopped it with docker compose down.
   
   # Service 2: The FastAPI Web server
   api:
@@ -18,7 +38,10 @@ services:
     environment:
       - REDIS_HOST=redis
     depends_on:
-      - redis
+      redis:
+        # Wait until Redis actually answers PING before booting FastAPI
+        condition: service_healthy
+    restart: unless-stopped
 
   # Service 3: The background RQ worker (uses the exact same dockerfile image)
   worker:
@@ -30,7 +53,14 @@ services:
     environment:
       - REDIS_HOST=redis
     depends_on:
-      - redis
+      redis:
+        # Wait until Redis actually answers PING before booting the RQ worker
+        condition: service_healthy
+    restart: unless-stopped
+
+# Named Docker volume managed by Docker on disk so Redis data survices 'docker compose up -d --build'
+volumes:
+  redis_data:
 
 # when we type docker compose up --build.
 # Docker packages everything in your current folder, sends the context into the Docket daemon, 
