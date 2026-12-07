@@ -35,73 +35,62 @@ jobs:
 
       - name: 6. Create dummy .env for Docker CI smoke test
         run: |
-          # write dummy Gemini key AND enable stub LLM mode so tha RQ worker container
-          # can resolve a ticket end-to-end without calling Google's live API.
+          # Production code no longer has USE_MOCK_LLM; only the env file itself is needed
+          # so docker-compose.yml's `env_file: .env` mounts cleanly.
           echo "GEMINI_API_KEY=dummy_key_for_ci" > .env
-          echo "USE_MOCK_LLM=true" >> .env
 
-      - name: 7. Build, boot containers, and run smoke test
+      - name: 7. Build, boot containers, and run end-to-end smoke test
         run: |
-          docker compose build
-          docker compose up -d # Docker CLI commands, just boots up the docker container with these commands.
-          docker compose ps
-
-          # Readiness Loop
-          # Poll /docs up to 15 times (every 2 seconds = 30s max) until FastAPI responds
+          # Layer docker-compose.ci.yml on top of docker-compose.yml so ONLY the CI worker
+          # injects FakeLLM—production docker-compose.yml stays 100% untouched.
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml build
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml ps
+          # --- Readiness Loop (waits up to 30s for FastAPI to respond) ---
           echo "Waiting for FastAPI to become ready..."
-          # generates the number 1 2 3 ... 15
           for i in $(seq 1 15); do
-
-          # it pings FastAPI documentation page inside the container. If fastapi started up correctly, it will return a 200 status code. If it crashed exit 1, forces the entire github actions pipeline to fail immediately, stopping broken code from reaching production.
-          if curl -sf http://localhost:8000/docs > /dev/null; then
-            echo "FastAPI is ready!"
-            break
-          fi
-
-          # If we hit attempt 15 and it's still not up, print container logs and fail CI
-          # checks if loop variabe i equals (-eq) 15
-          if [ "$i" -eq 15 ]; then
-            echo "ERROR: FastAPI didn't become ready in time."
-            docker compose logs
-            exit 1
-          fi
-            sleep 2
-          done
-          
-          # End-to-End Test Part 1: Submit ticket via POST 
-          # Capture the JSON response body into the RESPONSE shell variable
-          RESPONSE=$(curl -sf -X POST http://localhost:8000/api/tickets \
-            -H "Content-Type: application/json" \
-            -d '{"merchant_id": "ci_smoke", "issue_text": "CI smoke test"}')
-          echo "POST response: $RESPONSE"
-
-          # Verify the API accepted and queued the job into Redis
-          echo "$RESPONSE" | grep -q '"queued"' || exit 1
-
-          # Parse out the generated ticket_id from the JSON response using Python
-          TICKET_ID=$(echo "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin)['ticket_id'])")
-          echo "Polling for ticket_id: $TICKET_ID"
-
-          # --- End-to-End Test Part 2: Poll GET until RQ worker completes it ---
-          for i in $(seq 1 15); do
-            POLL_RESPONSE=$(curl -sf "http://localhost:8000/api/tickets/$TICKET_ID")
-            echo "Poll attempt $i: $POLL_RESPONSE"
-            if echo "$POLL_RESPONSE" | grep -q '"completed"'; then
-              echo "SUCCESS: Full pipeline (API -> Redis -> Worker -> LangGraph -> Redis) verified!"
+            if curl -sf http://localhost:8000/docs > /dev/null; then
+              echo "FastAPI is ready!"
               break
             fi
             if [ "$i" -eq 15 ]; then
-              echo "ERROR: Worker did not complete ticket in time."
-              docker compose logs
+              echo "ERROR: FastAPI did not become ready in time."
+              docker compose -f docker-compose.yml -f docker-compose.ci.yml logs
               exit 1
             fi
             sleep 2
           done
-      
+
+          # --- End-to-End Test Part 1: Submit ticket via POST ---
+          RESPONSE=$(curl -sf -X POST http://localhost:8000/api/tickets \
+            -H "Content-Type: application/json" \
+            -d '{"merchant_id": "ci_smoke", "issue_text": "CI smoke test"}')
+          echo "POST response: $RESPONSE"
+          echo "$RESPONSE" | grep -q '"queued"' || exit 1
+
+          # Parse ticket_id from JSON response
+          TICKET_ID=$(echo "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin)['ticket_id'])")
+          echo "Polling for ticket_id: $TICKET_ID"
+
+          # --- End-to-End Test Part 2: Poll GET until CI worker completes it ---
+          for i in $(seq 1 15); do
+            POLL_RESPONSE=$(curl -sf "http://localhost:8000/api/tickets/$TICKET_ID")
+            echo "Poll attempt $i: $POLL_RESPONSE"
+            if echo "$POLL_RESPONSE" | grep -q '"completed"'; then
+              echo "SUCCESS: Full pipeline (API -> Redis -> CI Worker -> LangGraph -> Redis) verified!"
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "ERROR: Worker did not complete ticket in time."
+              docker compose -f docker-compose.yml -f docker-compose.ci.yml logs
+              exit 1
+            fi
+            sleep 2
+          done
       - name: 8. Tear down Docker containers
         # putting docker compose down in its own step with if: always() guarantees GitHub cleanly shuts down the containers even if step 7 fails partway through.
         if: always() 
-        run: docker compose down
+        run: docker compose -f docker-compose.yml -f docker-compose.ci.yml down
 
   # Job 2: Continuous Deployment (Ship to AWS EC2 via SSH)
   deploy-to-aws:

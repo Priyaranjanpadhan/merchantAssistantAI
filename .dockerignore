@@ -1,6 +1,6 @@
 .venv
 __pycache__
-*.__pyc
+*.pyc
 .env
 .git
 **/*.pdf
@@ -8,3 +8,4 @@ __pycache__
 .ruff_cache/
 tests/
 requirements-dev.txt
+docker-compose.ci.yml

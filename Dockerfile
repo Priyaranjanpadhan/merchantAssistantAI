@@ -6,6 +6,7 @@ ENV PYTHONUNBUFFERED=1
 
 # 3. Creates a folder named /app inside that Linux container and moves inside it(like running cd /app). 
 WORKDIR /app
+ENV PYTHONPATH=/app
 
 # 4. Copies only your requirements.txt file from your Mac into the container's /app folder.
 COPY requirements.txt .
@@ -24,6 +25,3 @@ COPY . .
 # By telling Uvicorn to host on 0.0.0.0, you tell the server: "Listen to all network interfaces". This allows from mac browser to cross the container boundary and reach FastAPI app.
 # app.main:app because main file is int app folder and :app is the server.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
-
-#8. Added python path
-ENV PYTHONPATH=/app
