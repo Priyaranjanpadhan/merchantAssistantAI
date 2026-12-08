@@ -105,7 +105,8 @@ def make_router_node(model: LLMClient):
     # 'model' via a closure no global LLM needed.
     def router_node(state: TicketState) -> dict:
         prompt = build_router_prompt(state["issue_text"])
-        response = model.invoke(prompt)
+        # Pass calling node identify out of bond via LangChain's native config metadata
+        response = model.invoke(prompt, config={"metadata": {"node": "router_node"}})
         return {"category": normalize_category(extract_text(response))}
 
     return router_node
@@ -115,7 +116,7 @@ def make_billing_node(model: LLMClient):
 
     def billing_node(state: TicketState) -> dict:
         prompt = build_billing_prompt(state["merchant_id"], state["issue_text"])
-        response = model.invoke(prompt)
+        response = model.invoke(prompt, config={"metadata": {"node": "billing_node"}})
         return {"resolution": extract_text(response)}
 
     return billing_node
@@ -123,7 +124,7 @@ def make_billing_node(model: LLMClient):
 def make_tech_node(model: LLMClient):
     def tech_node(state: TicketState) -> dict:
         prompt = build_tech_prompt(state["merchant_id"], state["issue_text"])
-        response = model.invoke(prompt)
+        response = model.invoke(prompt, config={"metadata": {"node": "tech_node"}})
         return {"resolution": extract_text(response)}
 
     return tech_node

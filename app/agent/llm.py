@@ -14,7 +14,7 @@ class LLMClient(Protocol):
     this protocol—whether it is Google Gemini, OpenAI, or our test FakeLLM.
     """
 
-    def invoke(self, prompt: str) -> Any: ...
+    def invoke(self, prompt: str, config: dict[str, Any] | None = None) -> Any: ...
 
 
 def build_gemini_llm() -> LLMClient:

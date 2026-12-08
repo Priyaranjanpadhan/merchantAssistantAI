@@ -50,7 +50,8 @@ def test_router_decision_routes_correctly():
 
 def test_agent_escalates_on_unrecognized_router_output():
     # Simulate a confused or prompt-injected classifier returning an invalid category
-    fake_agent = build_support_agent(llm=FakeLLM(category_to_return="REFUND_NOW"))
+    fake_llm = FakeLLM(category_to_return="REFUND_NOW")
+    fake_agent = build_support_agent(llm=fake_llm)
     result = fake_agent.invoke({
         "ticket_id": "test-004",
         "merchant_id": "gyana",
@@ -60,6 +61,7 @@ def test_agent_escalates_on_unrecognized_router_output():
     # Must normalize category to UNCLASSIFIED and escalate deterministically
     assert result["category"] == "UNCLASSIFIED"
     assert "escalated to a human support specialist" in result["resolution"]
+    assert fake_llm.called_nodes == ["router_node"]
 
 
 def test_router_prompt_wraps_and_escapes_injection_delimiters():

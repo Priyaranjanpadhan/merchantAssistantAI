@@ -10,9 +10,11 @@ from rq.job import JobStatus
 from app.config import settings
 from app.redis_client import get_redis_conn
 from app.schemas import TicketRequest
-from app.worker import process_tickets
 
 app = FastAPI(title="MerchantAssist AI Backend", version="1.0.0")
+# Dotted import path passed to RQ so FastAPI enqueues jobs without importing 
+# app.worker, LangGraph, LangChain or future RAG libraries into API memory
+PROCESS_TICKETS_JOB = "app.worker.process_tickets"
 
 def get_ticket_queue(redis_conn: Annotated[Redis, Depends(get_redis_conn)]) -> Queue:
     """FastAPI dependency that builds the RQ queue using the injected Redis client."""
@@ -62,7 +64,7 @@ async def generate_ticket(
 
     # enqueue function to the queue
     ticket_queue.enqueue(
-        process_tickets,
+        PROCESS_TICKETS_JOB,
         unique_id,
         ticket.merchant_id,
         ticket.issue_text,
