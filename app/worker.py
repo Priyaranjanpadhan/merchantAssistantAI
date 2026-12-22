@@ -1,6 +1,8 @@
 import json
 from functools import lru_cache
 
+from rq import Worker
+
 from app.agent import build_support_agent
 from app.config import settings
 from app.redis_client import get_redis_conn
@@ -44,3 +46,16 @@ def process_tickets(ticket_id: str, merchant_id: str, issue_text: str, agent=Non
 
     print(f"Ticket {ticket_id} resolved under category: {result['category']}")
     return result
+
+def run_worker() -> None:
+    """Validate config, preload the cached agent, and start the RQ worker."""
+    # Fail fast at startup if GEMINI_API_KEY is missing (not on the first customer ticket).
+    settings.require_gemini_api_key()
+    # Warm up the compiled LangGraph agent once before RQ begins handling jobs
+    get_support_agent()
+
+    worker = Worker([settings.queue_name], connection=get_redis_conn())
+    worker.work()
+
+if __name__ == "__main__":
+    run_worker()

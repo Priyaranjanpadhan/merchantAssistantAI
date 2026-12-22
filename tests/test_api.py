@@ -188,3 +188,23 @@ def test_create_ticket_rejects_invalid_inputs(client, fake_redis, payload):
     # Confirm rejected requests NEVER pollute the Redis queue
     queue = Queue(settings.queue_name, connection=fake_redis)
     assert len(queue) == 0
+
+class FailingAgent:
+    def invoke(self, state: dict) -> dict:
+        raise RuntimeError("Simulated Gemini outage")
+
+def test_worker_propagates_agent_error_without_saving_result(fake_redis):
+    ticket_id = "ticket_agent_crash"
+
+    # Exception must bubble up so RQ marks the job FAILED (never swallow silently)
+    with pytest.raises(RuntimeError, match="Simulated Gemini outage"):
+        process_tickets(
+            ticket_id=ticket_id,
+            merchant_id="gyana",
+            issue_text="Payment failed.",
+            agent=FailingAgent(),
+            redis_conn=fake_redis
+        )
+
+    # Failed job must never write a partial or fake "completed" result to redis
+    assert fake_redis.get(f"result:{ticket_id}") is None

@@ -1,7 +1,6 @@
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 
 from app.config import settings
@@ -19,14 +18,16 @@ class LLMClient(Protocol):
 
 def build_gemini_llm() -> LLMClient:
     """Build the real production Gemini LLM with automatic backup fallback."""
-    load_dotenv()
+    api_key = settings.require_gemini_api_key()
     primary_model = init_chat_model(
         settings.primary_model,
+        api_key=api_key,
         timeout=settings.llm_timeout,
         max_retries=settings.llm_max_retries,
     )
     backup_model = init_chat_model(
         settings.backup_model,
+        api_key=api_key,
         timeout=settings.llm_timeout,
         max_retries=settings.llm_max_retries,
     )

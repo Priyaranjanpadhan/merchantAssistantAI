@@ -1,3 +1,6 @@
+import pytest
+from pydantic import SecretStr
+
 from app.agent import (
     build_support_agent,
     extract_text,
@@ -6,7 +9,9 @@ from app.agent import (
     router_decision,
     set_llm_factory,
 )
+from app.agent.llm import build_gemini_llm
 from app.agent.prompts import build_router_prompt
+from app.config import settings
 from tests.fakes import FakeLLM, FakeResponse
 
 
@@ -96,6 +101,7 @@ def test_agent_routes_technical_ticket():
 
     assert result["category"] == "TECHNICAL"
     assert result["resolution"] == "MOCK_TECH_RESOLUTION"
+
 def test_build_support_agent_uses_registered_llm_factory():
     # Register a fake factory via the provider boundary (just like CI does)
     set_llm_factory(lambda: FakeLLM(category_to_return="TECHNICAL"))
@@ -112,3 +118,59 @@ def test_build_support_agent_uses_registered_llm_factory():
     finally:
         # Always reset global state in a finally block so it never leaks to other tests
         reset_llm_factory()
+
+def test_build_gemini_llm_raises_when_api_key_missing(monkeypatch):
+    # Simulate a misconfigured deployment with no GEMINI_API_KEY
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+
+    with pytest.raises(ValueError, match="GEMINI_API_KEY is missing"):
+        build_gemini_llm()
+
+
+def test_build_gemini_llm_attaches_fallback_model(monkeypatch):
+    monkeypatch.setattr(settings, "gemini_api_key", SecretStr("test-gemini-key"))
+
+    init_calls: list[tuple[str, dict]] = []
+
+    class FakeChatModel:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+            self.attached_fallbacks: list | None = None
+
+        def with_fallbacks(self, fallbacks: list):
+            self.attached_fallbacks = fallbacks
+            return self
+
+    def fake_init_chat_model(model_name: str, **kwargs):
+        init_calls.append((model_name, kwargs))
+        return FakeChatModel(model_name)
+
+    # Swap out LangChain's real init_chat_model inside app.agent.llm (zero network calls)
+    monkeypatch.setattr("app.agent.llm.init_chat_model", fake_init_chat_model)
+
+    built_llm = build_gemini_llm()
+
+    # Verify both primary and backup models received the explicit API key, timeout & retries
+    assert len(init_calls) == 2
+    assert init_calls[0] == (
+        settings.primary_model,
+        {
+            "api_key": "test-gemini-key",
+            "timeout": settings.llm_timeout,
+            "max_retries": settings.llm_max_retries,
+        },
+    )
+    assert init_calls[1] == (
+        settings.backup_model,
+        {
+            "api_key": "test-gemini-key",
+            "timeout": settings.llm_timeout,
+            "max_retries": settings.llm_max_retries,
+        },
+    )
+
+    # Verify primary_model attached backup_model as its fallback
+    assert built_llm.model_name == settings.primary_model
+    assert built_llm.attached_fallbacks is not None
+    assert len(built_llm.attached_fallbacks) == 1
+    assert built_llm.attached_fallbacks[0].model_name == settings.backup_model
