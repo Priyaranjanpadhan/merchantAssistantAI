@@ -47,7 +47,7 @@ services:
   worker:
     build: .
     container_name: merchantassistai_worker
-    command: rq worker support_tickets
+    command: python -m app.worker
     env_file:
       - .env
     environment:
