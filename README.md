@@ -151,7 +151,7 @@ merchantAssistantAI/
 
 1. **Clone the repository:**
    ```bash
-   git clone [https://github.com/Priyaranjanpadhan/merchantAssistantAI.git](https://github.com/Priyaranjanpadhan/merchantAssistantAI.git)
+   git clone https://github.com/Priyaranjanpadhan/merchantAssistantAI.git
    cd merchantAssistantAI
    ```
 2. **Create your `.env` file:**

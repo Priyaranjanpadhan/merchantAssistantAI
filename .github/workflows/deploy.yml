@@ -139,5 +139,3 @@ jobs:
 # > vs. >> in Step 6 (.env creation):
 # Single > creates/overwrites .env from scratch with line 1 (GEMINI_API_KEY=...).
 # Double >> appends line 2 (USE_MOCK_LLM=true) to the bottom without erasing line 1.
-# Because docker-compose.yml already gives both api and worker env_file: - .env, both containers automatically pick up USE_MOCK_LLM=true in CI without changing docker-compose.yml.
-

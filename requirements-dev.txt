@@ -1,5 +1,5 @@
 # we put a separate requirements because it's only for testing, it doesn't need to be on AWS.
-pytest
-fakeredis
-httpx
-ruff
+pytest===9.2.0
+fakeredis===2.41.0
+httpx===0.28.1
+ruff===0.17.6
