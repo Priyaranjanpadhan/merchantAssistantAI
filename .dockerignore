@@ -9,3 +9,4 @@ __pycache__
 tests/
 requirements-dev.txt
 docker-compose.ci.yml
+PDF/
